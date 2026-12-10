@@ -28,12 +28,13 @@ ARCH="$(uname -m)"
 case "$ARCH" in
     arm64)
         ECLIPSE_BIN="$ECLIPSE_DIR/eclipsecpp-arm64/Eclipse.app/Contents/MacOS/eclipse"
-        BREW_BIN="/opt/homebrew/bin"
+        PACKAGES_BIN="/opt/homebrew/bin"
         COMPILER_DIR="/usr/bin"
         ;;
     x86_64)
         ECLIPSE_BIN="$ECLIPSE_DIR/eclipsecpp-x86_64/Eclipse.app/Contents/MacOS/eclipse"
-        BREW_BIN="/usr/local/bin"
+        # MacPorts, which the installer uses on Intel, ahead of an older Homebrew.
+        PACKAGES_BIN="/opt/local/bin:/opt/local/sbin:/usr/local/bin"
         COMPILER_DIR="/usr/bin"
         ;;
     *)
@@ -45,11 +46,12 @@ if [[ ! -x "$ECLIPSE_BIN" ]]; then
     die "Eclipse binary not found for $ARCH at: $ECLIPSE_BIN"
 fi
 
-# Apps launched from Finder inherit launchd's minimal PATH (no Homebrew, no
-# CommandLineTools shims). Prepend the arch-correct brew bin + standard system
-# dirs so the wizard's `git`, CMake, compilers, etc. resolve. Everything Eclipse
-# spawns (ProcessBuilder, external tools, terminal view) inherits this PATH.
-export PATH="$BREW_BIN:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
+# Apps launched from Finder inherit launchd's minimal PATH (no Homebrew or
+# MacPorts, no CommandLineTools shims). Prepend the arch-correct package bins +
+# standard system dirs so the wizard's `git`, CMake, compilers, etc. resolve.
+# Everything Eclipse spawns (ProcessBuilder, external tools, terminal view)
+# inherits this PATH.
+export PATH="$PACKAGES_BIN:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
 export CC="$COMPILER_DIR/clang"
 export CXX="$COMPILER_DIR/clang++"
 
