@@ -1,4 +1,4 @@
-version="0.6.0"
+version="0.7.0"
 echo "Installation script version $version"
 
 # ---- helper: pull values from metadata JSON ----
@@ -62,12 +62,31 @@ clt_installed() {
     xcode-select -p >/dev/null 2>&1 && [ -f "$(xcode-select -p)/usr/bin/clang" ]
 }
 
+# lldb-dap, the debugger Glist Studio uses, comes with the Command Line Tools
+# for Xcode 16 and newer, which need macOS 14.5.
+has_lldb_dap() {
+    xcrun --find lldb-dap >/dev/null 2>&1
+}
+lldb_dap_possible() {
+    local version major minor
+    version=$(sw_vers -productVersion)
+    major=${version%%.*}
+    minor=$(printf '%s' "$version" | cut -s -d. -f2)
+    [ "$major" -gt 14 ] || { [ "$major" -eq 14 ] && [ "${minor:-0}" -ge 5 ]; }
+}
+# Whether xcode-select points at the Command Line Tools rather than an Xcode.
+clt_selected() {
+    case "$(xcode-select -p)" in */CommandLineTools) return 0 ;; esac
+    return 1
+}
+
 # ---- sudo: prompt once, keep alive for the rest of the script ----
 # Saves us from getting prompted again mid-install (e.g. before codesign). Only
-# needed for the Command Line Tools, a first Homebrew install, MacPorts and
-# Eclipse, so an Apple Silicon Mac that has the first two and skips Eclipse is
-# not asked for a password.
-if ! clt_installed || { ! $skip_brew && { $use_ports || ! command -v brew >/dev/null 2>&1; }; } || [ -z "$no_eclipse" ]; then
+# needed for the Command Line Tools (or an update that brings lldb-dap), a first
+# Homebrew install, MacPorts and Eclipse, so an Apple Silicon Mac that has the
+# first two and skips Eclipse is not asked for a password.
+if ! clt_installed || { lldb_dap_possible && clt_selected && ! has_lldb_dap; } \
+    || { ! $skip_brew && { $use_ports || ! command -v brew >/dev/null 2>&1; }; } || [ -z "$no_eclipse" ]; then
     sudo -v || fail "Administrator access is needed"
     ( while true; do sudo -n true; sleep 60; kill -0 $$ 2>/dev/null || exit; done ) >/dev/null 2>&1 &
     sudo_keeper_pid=$!
@@ -79,6 +98,23 @@ fi
 # We only need CLT (clang, git, make) for cmake-driven builds. Full Xcode is
 # only required for iOS targeting and is left to the user — install via
 # `brew install xcodes && xcodes install --latest` if needed.
+
+# `softwareupdate` only lists CLT while this sentinel exists; the trick is
+# documented across e.g. Homebrew's own install script.
+clt_sentinel=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+
+# The label of the newest Command Line Tools softwareupdate offers, as
+# "Command Line Tools for Xcode-16.2".
+clt_label() {
+    softwareupdate --list 2>&1 \
+        | grep -E "\\*.*Command Line Tools" \
+        | sed -E 's/^[* ]*Label:[[:space:]]*//; s/[[:space:]]+$//' \
+        | awk '{ v = $0; sub(/.*Xcode[- ]*/, "", v); split(v, n, "."); k = n[1] * 1000 + n[2]; if (k >= best) { best = k; label = $0 } } END { print label }'
+}
+clt_major() {
+    printf '%s' "$1" | sed -nE 's/.*Xcode[- ]*([0-9]+).*/\1/p'
+}
+
 install_xcode_clt() {
     if clt_installed; then
         echo "Xcode Command Line Tools already installed"
@@ -86,35 +122,17 @@ install_xcode_clt() {
     fi
 
     echo "Installing Xcode Command Line Tools (this can take 5-15 minutes)..."
-
-    # `softwareupdate` only lists CLT once this sentinel exists; the trick is
-    # documented across e.g. Homebrew's own install script.
-    sudo touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-
+    sudo touch "$clt_sentinel"
     local pkg
-    pkg=$(softwareupdate --list 2>&1 \
-        | grep -E "\\*.*Command Line Tools" \
-        | grep -E "macOS|$(sw_vers -productVersion | cut -d. -f1)" \
-        | tail -1 \
-        | sed -E 's/^[* ]*Label:[[:space:]]*//' \
-        | sed -E 's/[[:space:]]+$//')
-
-    if [ -z "$pkg" ]; then
-        # Fall back: take the most recent listed CLT package.
-        pkg=$(softwareupdate --list 2>&1 \
-            | grep -E "\\*.*Command Line Tools" \
-            | tail -1 \
-            | sed -E 's/^[* ]*Label:[[:space:]]*//' \
-            | sed -E 's/[[:space:]]+$//')
-    fi
+    pkg=$(clt_label)
 
     if [ -n "$pkg" ]; then
         echo "Installing package: $pkg"
         sudo softwareupdate -i "$pkg" --verbose
-        sudo rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+        sudo rm -f "$clt_sentinel"
     else
         # Last-resort: trigger GUI installer and poll until it completes.
-        sudo rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+        sudo rm -f "$clt_sentinel"
         echo "Could not find CLT in softwareupdate; triggering GUI installer."
         echo "Click 'Install' in the dialog and wait — this script will resume automatically."
         xcode-select --install 2>/dev/null || true
@@ -128,8 +146,34 @@ install_xcode_clt() {
         done
     fi
 }
+
+# Command Line Tools from before Xcode 16 have no lldb-dap, so they are updated
+# where macOS takes newer ones.
+update_clt_for_debugger() {
+    clt_installed && ! has_lldb_dap || return 0
+    if ! lldb_dap_possible; then
+        echo "No debugger for Glist Studio: lldb-dap comes with the Command Line Tools for Xcode 16, which need macOS 14.5."
+        return 0
+    fi
+    if ! clt_selected; then
+        echo "No debugger for Glist Studio: $(xcode-select -p) has no lldb-dap. Update Xcode to 16 or newer."
+        return 0
+    fi
+    sudo touch "$clt_sentinel"
+    local pkg
+    pkg=$(clt_label)
+    if [ "$(clt_major "$pkg")" -ge 16 ] 2>/dev/null; then
+        echo "Updating the Command Line Tools for the debugger: $pkg"
+        sudo softwareupdate -i "$pkg" --verbose || echo "Could not update the Command Line Tools; Glist Studio's debugger needs version 16 or newer"
+    else
+        echo "No debugger for Glist Studio: softwareupdate offers no Command Line Tools 16 or newer."
+    fi
+    sudo rm -f "$clt_sentinel"
+}
+
 step "Xcode Command Line Tools"
 install_xcode_clt
+update_clt_for_debugger
 
 # Once, rather than a new line on every run.
 add_to_zprofile() {
