@@ -1,4 +1,4 @@
-version="0.5.0"
+version="0.6.0"
 echo "Installation script version $version"
 
 # ---- helper: pull values from metadata JSON ----
@@ -12,7 +12,7 @@ metadata_get() {
 # ---- args ----
 # Each can also come from the environment, for runs that cannot pass flags
 # (Glist Studio sets them):
-#   --skip-brew                                      leave Homebrew and its packages alone
+#   --skip-brew                                      leave Homebrew (MacPorts on Intel) and its packages alone
 #   --github-user NAME   GLIST_GITHUB_USERNAME=NAME  clone NAME's forks (default: GlistEngine)
 #   --unattended         GLIST_UNATTENDED=1          ask nothing; sudo may still ask for a password
 #   --no-eclipse         GLIST_NO_ECLIPSE=1          skip Eclipse: no Gatekeeper change, signing or /Applications link
@@ -50,15 +50,24 @@ fail() {
 
 brew_prefix=""
 
+# Homebrew no longer supports Intel Macs, so they get MacPorts instead. uname
+# says x86_64 under Rosetta too, so ask the hardware.
+ports_prefix="/opt/local"
+use_ports=true
+if [ "$(uname -m)" = "arm64" ] || [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]; then
+    use_ports=false
+fi
+
 clt_installed() {
     xcode-select -p >/dev/null 2>&1 && [ -f "$(xcode-select -p)/usr/bin/clang" ]
 }
 
 # ---- sudo: prompt once, keep alive for the rest of the script ----
 # Saves us from getting prompted again mid-install (e.g. before codesign). Only
-# needed for the Command Line Tools, a first Homebrew install and Eclipse, so a
-# Mac that has the first two and skips Eclipse is not asked for a password.
-if ! clt_installed || { ! $skip_brew && ! command -v brew >/dev/null 2>&1; } || [ -z "$no_eclipse" ]; then
+# needed for the Command Line Tools, a first Homebrew install, MacPorts and
+# Eclipse, so an Apple Silicon Mac that has the first two and skips Eclipse is
+# not asked for a password.
+if ! clt_installed || { ! $skip_brew && { $use_ports || ! command -v brew >/dev/null 2>&1; }; } || [ -z "$no_eclipse" ]; then
     sudo -v || fail "Administrator access is needed"
     ( while true; do sudo -n true; sleep 60; kill -0 $$ 2>/dev/null || exit; done ) >/dev/null 2>&1 &
     sudo_keeper_pid=$!
@@ -122,44 +131,99 @@ install_xcode_clt() {
 step "Xcode Command Line Tools"
 install_xcode_clt
 
-# ---- brew ----
-step "Homebrew and libraries"
-if ! $skip_brew; then
-    if ! command -v brew >/dev/null 2>&1; then
-        echo "Brew is not installed!"
-        NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || fail "Could not install Homebrew"
-        # Fresh install won't be in PATH yet, init from known location
-        if [[ "$(uname -m)" == "arm64" ]]; then
-            eval "$(/opt/homebrew/bin/brew shellenv)"
-        else
-            eval "$(/usr/local/bin/brew shellenv)"
-        fi
+# Once, rather than a new line on every run.
+add_to_zprofile() {
+    grep -qsxF "$1" ~/.zprofile || printf '\n%s\n' "$1" >> ~/.zprofile
+}
+
+# ---- MacPorts (Intel) ----
+# Its installer is made per macOS version. Intel Macs end at macOS 26, so the
+# list is complete.
+install_macports() {
+    local major name tag pkg tmp
+    major=$(sw_vers -productVersion | cut -d. -f1)
+    case "$major" in
+        11) name=BigSur ;;
+        12) name=Monterey ;;
+        13) name=Ventura ;;
+        14) name=Sonoma ;;
+        15) name=Sequoia ;;
+        26) name=Tahoe ;;
+        *) fail "MacPorts has no installer for macOS $(sw_vers -productVersion)" ;;
+    esac
+    tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/macports/macports-base/releases/latest)
+    tag="${tag##*/}"
+    case "$tag" in
+        v[0-9]*) ;;
+        *) fail "Could not find the latest MacPorts release" ;;
+    esac
+    pkg="MacPorts-${tag#v}-$major-$name.pkg"
+    tmp=$(mktemp -d)
+    echo "Downloading $pkg"
+    curl -fL -o "$tmp/$pkg" "https://github.com/macports/macports-base/releases/download/$tag/$pkg" || fail "Could not download MacPorts"
+    sudo installer -pkg "$tmp/$pkg" -target / || fail "Could not install MacPorts"
+    rm -rf "$tmp"
+}
+
+if $use_ports; then
+    step "MacPorts and libraries"
+    if ! $skip_brew; then
+        [ -x "$ports_prefix/bin/port" ] || install_macports
+        port="$ports_prefix/bin/port"
+        # Networks that block rsync stop this; the ports tree it has may still do.
+        sudo "$port" -N selfupdate || echo "Could not update MacPorts, going on with its current ports"
+        sudo "$port" -N install git openssl cmake glew glfw glm freetype assimp curl wget pkgconfig ninja \
+            || fail "Could not install the MacPorts packages"
+        # The engine builds without Vulkan, so these may fail on their own.
+        sudo "$port" -N install vulkan-loader vulkan-headers MoltenVK vulkan-tools shaderc glslang \
+            || echo "Could not install the Vulkan packages; the engine builds without Vulkan"
     else
-        # Already installed, still need to init for this session
-        eval "$(brew shellenv)"
+        echo "Skipping MacPorts install step"
     fi
-    brew_prefix="$(brew --prefix)"
-    brew install git openssl@3 cmake glew glfw glm freetype assimp curl wget pkg-config ninja vulkan-loader vulkan-headers molten-vk vulkan-tools shaderc glslang \
-        || fail "Could not install the Homebrew packages"
+    if [ -x "$ports_prefix/bin/port" ]; then
+        add_to_zprofile "export PATH=$ports_prefix/bin:$ports_prefix/sbin:\$PATH"
+        export PATH="$ports_prefix/bin:$ports_prefix/sbin:$PATH"
+    fi
+    if [ -x /usr/local/bin/brew ]; then
+        echo "Homebrew in /usr/local is no longer used. Its headers there can shadow MacPorts' in builds; uninstall it if a build fails."
+    fi
 else
-    echo "Skipping Homebrew install step"
-    if command -v brew >/dev/null 2>&1; then
+    # ---- brew ----
+    step "Homebrew and libraries"
+    if ! $skip_brew; then
+        if ! command -v brew >/dev/null 2>&1; then
+            echo "Brew is not installed!"
+            NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || fail "Could not install Homebrew"
+            # Fresh install won't be in PATH yet, init from known location
+            if [[ "$(uname -m)" == "arm64" ]]; then
+                eval "$(/opt/homebrew/bin/brew shellenv)"
+            else
+                eval "$(/usr/local/bin/brew shellenv)"
+            fi
+        else
+            # Already installed, still need to init for this session
+            eval "$(brew shellenv)"
+        fi
         brew_prefix="$(brew --prefix)"
+        brew install git openssl@3 cmake glew glfw glm freetype assimp curl wget pkg-config ninja vulkan-loader vulkan-headers molten-vk vulkan-tools shaderc glslang \
+            || fail "Could not install the Homebrew packages"
+    else
+        echo "Skipping Homebrew install step"
+        if command -v brew >/dev/null 2>&1; then
+            brew_prefix="$(brew --prefix)"
+        fi
     fi
-fi
 
-if [ -n "$brew_prefix" ]; then
-    echo "OPENSSL VER:"
-    ls "$brew_prefix/Cellar/openssl@3" 2>/dev/null || true
+    if [ -n "$brew_prefix" ]; then
+        echo "OPENSSL VER:"
+        ls "$brew_prefix/Cellar/openssl@3" 2>/dev/null || true
 
-    echo "LLVM VER:"
-    ls "$brew_prefix/Cellar/llvm" 2>/dev/null || true
+        echo "LLVM VER:"
+        ls "$brew_prefix/Cellar/llvm" 2>/dev/null || true
 
-    # Once, rather than a new line on every run.
-    if ! grep -qs "export PATH=\$PATH:$brew_prefix/bin" ~/.zprofile; then
-        (echo; echo "export PATH=\$PATH:$brew_prefix/bin") >> ~/.zprofile
+        add_to_zprofile "export PATH=\$PATH:$brew_prefix/bin"
+        export PATH="$PATH:$brew_prefix/bin"
     fi
-    export PATH="$PATH:$brew_prefix/bin"
 fi
 
 # ---- dirs ----
