@@ -1,4 +1,4 @@
-version="0.7.0"
+version="0.8.0"
 echo "Installation script version $version"
 
 # ---- helper: pull values from metadata JSON ----
@@ -316,6 +316,19 @@ META_VERSION=$(metadata_get "$META_JSON" version)
 ZIP="$PATTERN"
 ZBIN_URL="https://github.com/${REPO}/releases/download/${META_VERSION}/${PATTERN}"
 
+# Zbins before 3.0.0 have no GlistEngine.app, and their Eclipse only works for the
+# user it was packaged by (/Users/noyan). Move one aside, with its workspace, so
+# the current zbin replaces it. Its zip can have the same name as the current one.
+OLD="$DIR-old-$(date +%Y%m%d-%H%M%S)"
+if [ -z "$no_eclipse" ] && [ -d "$DIR" ] && [ ! -d "$DIR/eclipse/GlistEngine.app" ]; then
+    mv "$DIR" "$OLD" || fail "Could not move the old zbin aside"
+    echo "Moved the old zbin to ~/dev/glist/zbin/$OLD"
+fi
+if [ ! -d "$DIR" ] && [ -f "$ZIP" ] && ! unzip -l "$ZIP" 2>/dev/null | grep "eclipse/GlistEngine.app/" >/dev/null; then
+    mv "$ZIP" "$OLD.zip" || fail "Could not move the old zbin's zip aside"
+    echo "Moved the old zbin's zip to ~/dev/glist/zbin/$OLD.zip"
+fi
+
 if [ ! -f "$ZIP" ]; then
     echo "Downloading zbin: $ZBIN_URL"
     wget --no-check-certificate --tries=inf --retry-connrefused --waitretry=1 -O "$ZIP" "$ZBIN_URL" || fail "Could not download the zbin"
@@ -342,6 +355,8 @@ else
     sudo codesign --force --deep --sign - eclipsecpp-x86_64/Eclipse.app
     sudo codesign --force --deep --sign - GlistEngine.app
     sudo ln -sf "$(pwd)/GlistEngine.app" "/Applications/GlistEngine.app"
+    # The link that installers before the 3.0.0 zbin made, to the Eclipse in it.
+    [ ! -L "/Applications/GlistEngine Eclipse" ] || sudo rm -f "/Applications/GlistEngine Eclipse"
 fi
 
 echo ""

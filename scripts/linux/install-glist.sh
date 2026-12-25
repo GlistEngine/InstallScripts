@@ -1,5 +1,5 @@
 #!/bin/bash
-version="0.3.0"
+version="0.4.0"
 echo "Installation script version $version"
 
 # ---- options ----
@@ -56,6 +56,52 @@ install_optional() {
             echo "  skipped (unavailable on this release): $pkg"
         fi
     done
+}
+
+# The zbin's Eclipse and its workspace were saved on the packager's machine, with
+# /home/noyan in their paths, so GlistEngine and GlistApp do not open for anyone
+# else. Points them at this user's home. Paths that are not under /home/noyan are
+# left alone, so running it again, or over a workspace in use, changes nothing else.
+use_own_home_in_eclipse() {
+    local eclipse_root="$1"
+    local packaged_home="/home/noyan"
+    local metadata="$eclipse_root/workspace/.metadata"
+    local file uri new_uri size
+
+    [ "$HOME" = "$packaged_home" ] && return 0
+    case "$HOME" in
+        *[!A-Za-z0-9/._-]*)
+            echo "Could not set up the Eclipse projects: $HOME has characters this script does not handle."
+            echo "In Eclipse, import GlistEngine/engine and myglistapps/GlistApp from ~/dev/glist."
+            return 0 ;;
+    esac
+
+    # Project locations are binary: a 16-byte marker, the 2-byte length of the
+    # URI, the URI, then data that does not depend on it.
+    for file in "$metadata"/.plugins/org.eclipse.core.resources/.projects/{*,.[!.]*}/.location; do
+        [ -f "$file" ] || continue
+        uri=$(tail -c +19 "$file" | LC_ALL=C tr '\0' '\n' | head -n 1)
+        case "$uri" in
+            "URI//file:$packaged_home/"*) ;;
+            *) continue ;;
+        esac
+        new_uri="URI//file:$HOME/${uri#"URI//file:$packaged_home/"}"
+        size=${#new_uri}
+        {
+            head -c 16 "$file"
+            printf "\\x$(printf %02x $((size / 256)))\\x$(printf %02x $((size % 256)))"
+            printf '%s' "$new_uri"
+            tail -c +$((19 + ${#uri})) "$file"
+        } > "$file.new" && mv "$file.new" "$file" || return 1
+    done
+
+    # The code index is binary too. Eclipse builds a new one when it is missing.
+    grep -lF "$packaged_home/" "$metadata"/.plugins/org.eclipse.cdt.core/*.pdom 2>/dev/null \
+        | while IFS= read -r file; do rm -f "$file"; done
+
+    # Everything else is text. .history holds old copies of source files.
+    grep -rIlF --exclude-dir=.history --exclude='*.log' "$packaged_home/" "$eclipse_root" \
+        | while IFS= read -r file; do sed -i "s|$packaged_home/|$HOME/|g" "$file" || exit 1; done
 }
 
 step "System packages"
@@ -157,12 +203,14 @@ ECLIPSE_ICON="$ECLIPSE_DIR/icon.xpm"
 if [ -n "$no_eclipse" ]; then
     echo "Skipped (--no-eclipse)"
 elif [ -x "$ECLIPSE_BIN" ]; then
+    use_own_home_in_eclipse ~/dev/glist/zbin/$UNZIP_DIR/eclipse || fail "Could not set up the Eclipse workspace"
+
     DESKTOP_FILE=~/.local/share/applications/glistengine-eclipse.desktop
     mkdir -p "$(dirname "$DESKTOP_FILE")"
     cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Name=GlistEngine Eclipse
-Exec=$ECLIPSE_BIN
+Exec="$ECLIPSE_BIN" -data "$HOME/dev/glist/zbin/$UNZIP_DIR/eclipse/workspace"
 Icon=$ECLIPSE_ICON
 Type=Application
 Categories=Development;IDE;
