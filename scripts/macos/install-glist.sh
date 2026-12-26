@@ -1,4 +1,4 @@
-version="0.8.0"
+version="0.9.0"
 echo "Installation script version $version"
 
 # ---- helper: pull values from metadata JSON ----
@@ -79,6 +79,13 @@ clt_selected() {
     case "$(xcode-select -p)" in */CommandLineTools) return 0 ;; esac
     return 1
 }
+
+# Homebrew before 7 makes sudo forget the password on every run, so update it
+# before asking for one. Its git needs the Command Line Tools.
+if ! $use_ports && ! $skip_brew && clt_installed && command -v brew >/dev/null 2>&1; then
+    echo "Updating Homebrew..."
+    brew update --quiet || echo "Could not update Homebrew, going on with the installed version"
+fi
 
 # ---- sudo: prompt once, keep alive for the rest of the script ----
 # Saves us from getting prompted again mid-install (e.g. before codesign). Only
@@ -249,7 +256,9 @@ else
             eval "$(brew shellenv)"
         fi
         brew_prefix="$(brew --prefix)"
-        brew install git openssl@3 cmake glew glfw glm freetype assimp curl wget pkg-config ninja vulkan-loader vulkan-headers molten-vk vulkan-tools shaderc glslang \
+        # No y/n prompt, and no sudo: it would make sudo forget the password.
+        HOMEBREW_NO_ASK=1 HOMEBREW_NO_SUDO=1 \
+            brew install git openssl@3 cmake glew glfw glm freetype assimp curl wget pkg-config ninja vulkan-loader vulkan-headers molten-vk vulkan-tools shaderc glslang \
             || fail "Could not install the Homebrew packages"
     else
         echo "Skipping Homebrew install step"
